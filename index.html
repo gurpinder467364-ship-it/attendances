@@ -493,7 +493,10 @@ async function render(){
 window.addEventListener('hashchange',()=>{closeModal();render();});
 Store.subscribe(()=>{ // live updates re-render current view (keep admin tab)
   const r=parseHash();
-  if(r.view==='admin'&&adminUnlocked)render();
+  if(r.view==='admin'){
+    if(adminUnlocked)render();
+    else{const pi=$('#pinInput');if(!pi||!pi.value)render();} // refresh PIN screen once settings load, but don't wipe a typed PIN
+  }
   else if(r.view==='punch')render();
 });
 
@@ -694,7 +697,7 @@ function installUI(){
 /* ===================== PIN GATE ===================== */
 function PinView(){
   const needSet=!SETTINGS.adminPin;
-  const inp=el('input',{type:'password',inputmode:'numeric',placeholder:'••••',
+  const inp=el('input',{id:'pinInput',type:'password',inputmode:'numeric',placeholder:'••••',
     maxlength:'8',style:'text-align:center;font-size:22px;letter-spacing:6px',
     onkeydown:e=>{if(e.key==='Enter')go();}});
   const inp2=needSet?el('input',{type:'password',inputmode:'numeric',placeholder:'Confirm',
