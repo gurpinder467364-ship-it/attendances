@@ -328,6 +328,15 @@ const fmtTime12=ts=>{const d=new Date(ts);let h=d.getHours();const m=pad(d.getMi
 const fmtDateLong=d=>d.toLocaleDateString(undefined,{weekday:'long',day:'numeric',month:'long',year:'numeric'});
 const fmtDateShort=key=>{const d=new Date(key+'T00:00');return d.toLocaleDateString(undefined,{day:'2-digit',month:'short'});};
 const minsToHM=m=>{if(m==null||isNaN(m))return'—';const h=Math.floor(m/60);const mm=Math.round(m%60);return h?`${h}h ${mm}m`:`${mm}m`;};
+const fmtMoney=n=>{if(n==null||isNaN(n))return'—';return (SETTINGS.currency||'₹')+Math.round(n).toLocaleString('en-IN');};
+const monthKey=(d=new Date())=>`${d.getFullYear()}-${pad(d.getMonth()+1)}`;
+const fmtMonth=key=>{const [y,m]=key.split('-');return new Date(+y,+m-1,1).toLocaleDateString(undefined,{month:'long',year:'numeric'});};
+/* distinct days a staff member had at least one punch-IN within a YYYY-MM month */
+function daysPresentInMonth(staffId,mKey){
+  const set=new Set();
+  RECORDS.forEach(r=>{if(r.staffId===staffId&&r.type==='in'&&String(r.date).startsWith(mKey))set.add(r.date);});
+  return set.size;
+}
 const genId=()=>Math.random().toString(36).slice(2,8);
 function newStaffCode(name){ // human-friendly code like "RAJ-4821"
   const base=(name||'EMP').trim().split(/\s+/)[0].slice(0,3).toUpperCase().replace(/[^A-Z]/g,'')||'EMP';
@@ -365,7 +374,8 @@ function getLocation(timeout=12000){
 const DEFAULT_SETTINGS={
   orgName:'My Organisation', adminPin:'',
   defShiftStart:'09:00', defShiftEnd:'18:00', defGrace:10,
-  geoRequired:false
+  geoRequired:false,
+  currency:'₹', workingDays:26
 };
 
 class LocalStore{
@@ -718,13 +728,14 @@ function PinView(){
 
 /* ===================== ADMIN SHELL ===================== */
 function AdminView(){
-  const tabsDef=[['dashboard','Dashboard'],['staff','Staff'],['reports','Reports'],['settings','Settings'],['setup','Setup']];
+  const tabsDef=[['dashboard','Dashboard'],['staff','Staff'],['reports','Reports'],['salary','Salary'],['settings','Settings'],['setup','Setup']];
   const tabs=tabsDef.map(([k,label])=>el('div',{class:'tab'+(adminTab===k?' active':''),
     onclick:()=>{adminTab=k;render();}},label));
   const body=el('div',{class:'wrap'});
   if(adminTab==='dashboard')body.append(DashboardPage());
   else if(adminTab==='staff')body.append(StaffPage());
   else if(adminTab==='reports')body.append(ReportsPage());
+  else if(adminTab==='salary')body.append(SalaryPage());
   else if(adminTab==='settings')body.append(SettingsPage());
   else if(adminTab==='setup')body.append(SetupPage());
   return el('div',{},TopBar(tabs),body);
@@ -803,7 +814,8 @@ function StaffPage(){
         el('span',{class:'pill accent'},s.code),
         s.dept?el('span',{},esc(s.dept)):null,
         el('span',{},`⏰ ${s.shiftStart}–${s.shiftEnd}`),
-        s.grace?el('span',{class:'faint'},`+${s.grace}m grace`):null)),
+        s.grace?el('span',{class:'faint'},`+${s.grace}m grace`):null,
+        (s.salary!=null&&s.salary>0)?el('span',{class:'pill ok'},`💰 ${fmtMoney(s.salary)}/mo`):null)),
     el('div',{class:'actions'},
       el('button',{class:'btn sm',onclick:()=>openLinkModal(s)},'🔗 Link'),
       el('button',{class:'btn sm',onclick:()=>openStaffModal(s)},'Edit'))
@@ -820,6 +832,7 @@ function openStaffModal(existing){
     shiftStart:el('input',{type:'time',value:s.shiftStart||SETTINGS.defShiftStart}),
     shiftEnd:el('input',{type:'time',value:s.shiftEnd||SETTINGS.defShiftEnd}),
     grace:el('input',{type:'number',min:'0',max:'120',value:s.grace??SETTINGS.defGrace}),
+    salary:el('input',{type:'number',min:'0',step:'any',value:s.salary??'',placeholder:'e.g. 15000',inputmode:'decimal'}),
     active:el('select',{},el('option',{value:'true'},'Active'),el('option',{value:'false'},'Inactive')),
   };
   f.active.value=String(s.active!==false);
@@ -834,6 +847,8 @@ function openStaffModal(existing){
     el('div',{class:'row2'},
       el('label',{class:'field'},el('span',{},'Grace (minutes late allowed)'),f.grace),
       el('label',{class:'field'},el('span',{},'Status'),f.active)),
+    el('label',{class:'field'},el('span',{},'Monthly Salary ('+(SETTINGS.currency||'₹')+')'),f.salary,
+      el('div',{class:'faint',style:'font-size:11.5px;margin-top:5px'},'Used for the Salary report — pay is auto-calculated from days present. Leave blank if not paid a salary.')),
     isEdit?el('div',{class:'callout'},'Staff ID: ',el('b',{},s.code),' — this never changes.'):null
   );
   async function save(){
@@ -846,6 +861,7 @@ function openStaffModal(existing){
       name:f.name.value.trim(),dept:f.dept.value.trim(),phone:phoneDigits,
       shiftStart:f.shiftStart.value||'09:00',shiftEnd:f.shiftEnd.value||'18:00',
       grace:Math.max(0,parseInt(f.grace.value)||0),
+      salary:f.salary.value.trim()===''?null:Math.max(0,parseFloat(f.salary.value)||0),
       active:f.active.value==='true',
       createdAt:s.createdAt||Date.now()
     };
@@ -1004,6 +1020,77 @@ function exportCSV(){
   toast('CSV exported','ok');
 }
 
+/* ---------- SALARY (monthly, pro-rated by attendance) ---------- */
+let salaryMonth=monthKey();
+/* returns one row per staff with salary, days present and payable for the chosen month */
+function buildSalaryRows(mKey){
+  const wd=Math.min(31,Math.max(1,parseInt(SETTINGS.workingDays)||26));
+  return STAFF.map(s=>{
+    const present=daysPresentInMonth(s.id,mKey);
+    const salary=(s.salary!=null&&!isNaN(s.salary))?Number(s.salary):null;
+    const perDay=salary!=null?salary/wd:null;
+    const payable=salary!=null?Math.min(salary,Math.round(perDay*present)):null;
+    return {staff:s,present,salary,perDay,payable,wd};
+  }).sort((a,b)=> (a.staff.name<b.staff.name?-1:1));
+}
+function SalaryPage(){
+  const wd=Math.min(31,Math.max(1,parseInt(SETTINGS.workingDays)||26));
+  const head=el('div',{class:'page-head'},
+    el('div',{},el('h2',{},'Monthly Salary'),el('p',{},'Auto-calculated from attendance · salary ÷ '+wd+' working days × days present')),
+    el('button',{class:'btn primary',onclick:()=>exportSalaryCSV(salaryMonth)},'⬇ Export CSV'));
+
+  const monthInput=el('input',{type:'month',value:salaryMonth,onchange:e=>{salaryMonth=e.target.value||monthKey();adminTab='salary';render();}});
+  const filters=el('div',{class:'card pad',style:'margin-bottom:18px'},
+    el('div',{style:'display:grid;grid-template-columns:1fr auto;gap:12px;align-items:end'},
+      el('label',{class:'field',style:'margin:0'},el('span',{},'Month'),monthInput),
+      el('div',{style:'display:flex;gap:8px'},
+        el('button',{class:'btn sm',onclick:()=>{salaryMonth=monthKey();adminTab='salary';render();}},'This month'),
+        el('button',{class:'btn sm',onclick:()=>{const n=new Date();salaryMonth=monthKey(new Date(n.getFullYear(),n.getMonth()-1,1));adminTab='salary';render();}},'Last month'))));
+
+  const rows=buildSalaryRows(salaryMonth);
+  const paid=rows.filter(r=>r.salary!=null);
+  const totalPay=paid.reduce((a,r)=>a+(r.payable||0),0);
+  const totalFull=paid.reduce((a,r)=>a+(r.salary||0),0);
+  const stats=el('div',{class:'stats'},
+    stat('accent','Staff on salary',paid.length),
+    stat('ok','Total payable',fmtMoney(totalPay)),
+    stat('warn','Full salary total',fmtMoney(totalFull)),
+    stat('accent','Month',fmtMonth(salaryMonth)));
+
+  if(!STAFF.length)return el('div',{},head,filters,stats,el('div',{class:'card'},emptyBox('💰','No staff yet. Add staff (with a monthly salary) first.')));
+
+  const table=el('div',{class:'tablewrap'},el('table',{},
+    el('thead',{},el('tr',{},
+      ...['Staff','ID','Monthly Salary','Days Present','Per Day','Payable'].map(h=>el('th',{},h)))),
+    el('tbody',{},...rows.map(r=>el('tr',{},
+      el('td',{},esc(r.staff.name),r.staff.active===false?el('span',{class:'pill neutral',style:'margin-left:6px'},'Inactive'):null),
+      el('td',{},el('span',{class:'pill accent'},r.staff.code)),
+      el('td',{class:'tnum'},r.salary!=null?fmtMoney(r.salary):el('span',{class:'faint'},'— not set')),
+      el('td',{class:'tnum'},r.present+' / '+r.wd),
+      el('td',{class:'tnum'},r.perDay!=null?fmtMoney(r.perDay):'—'),
+      el('td',{class:'tnum'},r.payable!=null?el('b',{},fmtMoney(r.payable)):el('span',{class:'faint'},'—'))
+    )),
+    paid.length?el('tr',{style:'border-top:2px solid var(--line);font-weight:700'},
+      el('td',{},'TOTAL'),el('td',{},''),el('td',{class:'tnum'},fmtMoney(totalFull)),el('td',{},''),el('td',{},''),
+      el('td',{class:'tnum'},fmtMoney(totalPay))):null)));
+
+  const note=el('div',{class:'callout',style:'margin-top:14px'},'“Days Present” counts each day the staff member punched in at least once. Pay = monthly salary ÷ '+wd+' working days × days present, capped at the full monthly salary. Set each person’s salary in the Staff tab; change working days in Settings.');
+  return el('div',{},head,filters,stats,table,note);
+}
+function exportSalaryCSV(mKey){
+  const rows=buildSalaryRows(mKey);
+  if(!rows.length){toast('No staff to export','bad');return;}
+  function q(v){v=String(v??'');return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
+  const header=['Month','Staff Name','Staff ID','Monthly Salary','Working Days','Days Present','Per Day','Payable'];
+  const lines=[header.join(',')];
+  rows.forEach(r=>lines.push([mKey,q(r.staff.name),r.staff.code,
+    r.salary??'',r.wd,r.present,r.perDay!=null?Math.round(r.perDay):'',r.payable??''].join(',')));
+  const blob=new Blob(['﻿'+lines.join('\n')],{type:'text/csv;charset=utf-8'});
+  const a=el('a',{href:URL.createObjectURL(blob),download:`salary_${mKey}.csv`});
+  document.body.append(a);a.click();a.remove();
+  toast('Salary CSV exported','ok');
+}
+
 /* ---------- SETTINGS ---------- */
 function SettingsPage(){
   const f={
@@ -1013,6 +1100,8 @@ function SettingsPage(){
     defGrace:el('input',{type:'number',min:'0',value:SETTINGS.defGrace}),
     geoRequired:el('select',{},el('option',{value:'false'},'Optional (punch even if location fails)'),
       el('option',{value:'true'},'Required (block punch without location)')),
+    currency:el('input',{value:SETTINGS.currency||'₹',maxlength:'4'}),
+    workingDays:el('input',{type:'number',min:'1',max:'31',value:SETTINGS.workingDays||26}),
     pin:el('input',{type:'password',inputmode:'numeric',placeholder:'Leave blank to keep current',maxlength:'8'}),
   };
   f.geoRequired.value=String(!!SETTINGS.geoRequired);
@@ -1021,6 +1110,8 @@ function SettingsPage(){
     SETTINGS.defShiftStart=f.defShiftStart.value;SETTINGS.defShiftEnd=f.defShiftEnd.value;
     SETTINGS.defGrace=Math.max(0,parseInt(f.defGrace.value)||0);
     SETTINGS.geoRequired=f.geoRequired.value==='true';
+    SETTINGS.currency=f.currency.value.trim()||'₹';
+    SETTINGS.workingDays=Math.min(31,Math.max(1,parseInt(f.workingDays.value)||26));
     if(f.pin.value){if(f.pin.value.length<4){toast('PIN needs 4+ digits','bad');return;}SETTINGS.adminPin=f.pin.value;}
     await Store.saveSettings(SETTINGS);toast('Settings saved','ok');render();
   }
@@ -1033,6 +1124,10 @@ function SettingsPage(){
         el('label',{class:'field'},el('span',{},'Default shift end'),f.defShiftEnd)),
       el('label',{class:'field'},el('span',{},'Default grace period (minutes)'),f.defGrace),
       el('label',{class:'field'},el('span',{},'Location capture'),f.geoRequired),
+      el('div',{class:'row2'},
+        el('label',{class:'field'},el('span',{},'Currency symbol'),f.currency),
+        el('label',{class:'field'},el('span',{},'Working days / month'),f.workingDays)),
+      el('div',{class:'faint',style:'font-size:11.5px;margin:-6px 0 14px'},'Salary report pays: monthly salary ÷ working days × days present (capped at full salary).'),
       el('label',{class:'field'},el('span',{},'Change Admin PIN'),f.pin),
       el('button',{class:'btn primary',onclick:save},'Save Settings')),
     el('div',{class:'card pad',style:'max-width:560px;margin-top:16px'},
