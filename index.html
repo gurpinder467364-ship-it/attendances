@@ -353,13 +353,17 @@ function toast(msg,kind=''){const t=el('div',{class:'toast '+kind},msg);$('#toas
 const hmToMin=s=>{if(!s)return null;const[a,b]=s.split(':').map(Number);return a*60+b;};
 
 /* ===================== GEOLOCATION ===================== */
-function getLocation(timeout=12000){
+function getLocation(){
   return new Promise(res=>{
     if(!('geolocation'in navigator)){res({status:'unsupported'});return;}
-    navigator.geolocation.getCurrentPosition(
-      p=>res({status:'ok',lat:+p.coords.latitude.toFixed(6),lng:+p.coords.longitude.toFixed(6),acc:Math.round(p.coords.accuracy)}),
-      e=>res({status:'error',code:e.code,message:e.message}),
-      {enableHighAccuracy:true,timeout,maximumAge:0}
+    const ok=p=>res({status:'ok',lat:+p.coords.latitude.toFixed(6),lng:+p.coords.longitude.toFixed(6),acc:Math.round(p.coords.accuracy)});
+    // Stage 1: precise GPS, fresh fix. If it fails/times out (common indoors), fall back to a
+    // faster network/Wi-Fi fix that also accepts a recent cached position — much higher success rate.
+    navigator.geolocation.getCurrentPosition(ok,
+      ()=>navigator.geolocation.getCurrentPosition(ok,
+        e=>res({status:'error',code:e.code,message:e.message}),
+        {enableHighAccuracy:false,timeout:20000,maximumAge:120000}),
+      {enableHighAccuracy:true,timeout:10000,maximumAge:0}
     );
   });
 }
@@ -615,7 +619,7 @@ function PunchView(code){
   async function doPunch(type){
     inBtn.disabled=true;outBtn.disabled=true;
     const gtxt=$('#geotxt',wrap);
-    gtxt.textContent='Getting your location…';
+    gtxt.textContent='Getting your location… (please allow & wait a few seconds)';
     const loc=await getLocation();
     let locText='',lat=null,lng=null,acc=null,locStatus=loc.status;
     if(loc.status==='ok'){lat=loc.lat;lng=loc.lng;acc=loc.acc;
@@ -789,7 +793,8 @@ function DashboardPage(){
     recent.length?el('div',{},...recent.map(r=>el('div',{class:'srow'},
       el('span',{class:'lt avatar',style:r.type==='in'?'background:var(--ok-soft);color:var(--ok);font-size:11px':'background:var(--accent-soft);color:var(--accent);font-size:11px'},r.type==='in'?'IN':'OUT'),
       el('div',{class:'meta'},el('div',{class:'nm'},esc(r.name)),
-        el('div',{class:'sub'},el('span',{},fmtTime12(r.ts)),r.locStatus==='ok'?el('span',{},'📍 located'):el('span',{class:'faint'},'no location')))
+        el('div',{class:'sub'},el('span',{},fmtTime12(r.ts)),
+          r.locStatus==='ok'?el('a',{href:`https://www.google.com/maps?q=${r.lat},${r.lng}`,target:'_blank',rel:'noopener',title:`${r.lat}, ${r.lng} (±${r.acc}m)`},'📍 Map'):el('span',{class:'faint'},'no location')))
     ))):emptyBox('🕐','No punches recorded yet today.'));
 
   return el('div',{},head,stats,
@@ -991,30 +996,34 @@ function buildReport(){
 
   const table=el('div',{class:'tablewrap'},el('table',{},
     el('thead',{},el('tr',{},
-      ...['Date','Staff','ID','First In','Last Out','Worked','Status','Location'].map(h=>el('th',{},h)))),
+      ...['Date','Staff','ID','In Time','In Location','Out Time','Out Location','Worked','Status'].map(h=>el('th',{},h)))),
     el('tbody',{},...rows.map(r=>el('tr',{},
       el('td',{class:'tnum'},fmtDateShort(r.date)),
       el('td',{},esc(r.name)),
       el('td',{},el('span',{class:'pill accent'},r.code)),
       el('td',{class:'tnum'},r.firstIn?fmtTime12(r.firstIn.ts):'—'),
+      el('td',{}, locCell(r.firstIn)),
       el('td',{class:'tnum'},r.lastOut?fmtTime12(r.lastOut.ts):(r.open?el('span',{class:'pill ok'},'Still in'):'—')),
+      el('td',{}, locCell(r.lastOut)),
       el('td',{class:'tnum'},minsToHM(r.worked)),
-      el('td',{}, r.late>0?el('span',{class:'pill warn'},r.late+'m late'):el('span',{class:'pill ok'},'On time')),
-      el('td',{}, locCell(r.firstIn))
+      el('td',{}, r.late>0?el('span',{class:'pill warn'},r.late+'m late'):el('span',{class:'pill ok'},'On time'))
     )))));
   return el('div',{},stats,table);
 }
 function locCell(rec){
-  if(!rec||rec.locStatus!=='ok')return el('span',{class:'faint'},'—');
-  return el('a',{href:`https://www.google.com/maps?q=${rec.lat},${rec.lng}`,target:'_blank',rel:'noopener'},'📍 Map');
+  if(!rec)return el('span',{class:'faint'},'—');
+  if(rec.locStatus!=='ok')return el('span',{class:'faint',title:rec.locText||'no location'},'no location');
+  return el('a',{href:`https://www.google.com/maps?q=${rec.lat},${rec.lng}`,target:'_blank',rel:'noopener',
+    title:`${rec.lat}, ${rec.lng} (±${rec.acc}m) — opens in Google Maps`},`📍 Map${rec.acc!=null?` (±${rec.acc}m)`:''}`);
 }
 function exportCSV(){
   const recs=filteredRecords();
   if(!recs.length){toast('Nothing to export','bad');return;}
-  const header=['Date','Time','Staff Name','Staff ID','Type','Latitude','Longitude','Accuracy(m)','Location Status'];
+  const header=['Date','Time','Staff Name','Staff ID','Type','Latitude','Longitude','Accuracy(m)','Location Status','Map Link'];
   const lines=[header.join(',')];
   recs.forEach(r=>{
-    lines.push([r.date,r.time,q(r.name),r.code,r.type,r.lat??'',r.lng??'',r.acc??'',r.locStatus??''].join(','));
+    const map=(r.locStatus==='ok'&&r.lat!=null)?`https://www.google.com/maps?q=${r.lat},${r.lng}`:'';
+    lines.push([r.date,r.time,q(r.name),r.code,r.type,r.lat??'',r.lng??'',r.acc??'',r.locStatus??'',map].join(','));
   });
   function q(v){v=String(v??'');return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
   const blob=new Blob(['﻿'+lines.join('\n')],{type:'text/csv;charset=utf-8'});
